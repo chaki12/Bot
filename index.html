@@ -15,7 +15,7 @@ td,th{border-bottom:1px solid #8884;padding:6px 4px;text-align:left}
 #log{font-size:13px;white-space:pre-wrap;opacity:.8}
 .wrap{overflow-x:auto}
 </style></head><body>
-<h2>Paper bot (lažni novac)</h2>
+<h2>Paper bot v2 (lažni novac)</h2>
 <button id="start">Pokreni</button><button id="stop" class="s">Stani</button><button id="reset" class="s">Resetuj</button>
 <p><label><input type="checkbox" id="practice"> Vježba: trguj i kad model nije dokazan (više trejdova)</label></p>
 <div id="big">Zaustavljen</div>
@@ -26,10 +26,10 @@ td,th{border-bottom:1px solid #8884;padding:6px 4px;text-align:left}
 <h3>Zatvoreni trejdovi</h3><div class="wrap"><table id="hist"></table></div>
 <h3>Dnevnik</h3><div id="log"></div>
 <script>
-const CFG={start:60,size:15,maxPos:4,coins:30,cost:0.007,minTarget:0.018,atrT:3,horizon:32,margin:0.03,maxDD:0.15,retrainH:6};
+const CFG={start:60,size:15,maxPos:4,coins:30,pool:60,staleH:2,staleMove:0.004,cost:0.007,minTarget:0.018,atrT:3,horizon:32,margin:0.03,maxDD:0.15,retrainH:2};
 const BAR=900000;
 const $=id=>document.getElementById(id);
-const fresh=()=>({cash:CFG.start,pos:{},hist:[],peak:CFG.start,log:[]});
+const fresh=()=>({cash:CFG.start,pos:{},hist:[],peak:CFG.start,log:[],mem:[],bench:{}});
 let S=fresh();
 try{S=Object.assign(S,JSON.parse(localStorage.getItem('paperbot')||'{}'))}catch(e){}
 const save=()=>{try{localStorage.setItem('paperbot',JSON.stringify(S))}catch(e){}};
@@ -82,7 +82,7 @@ function btcMap(c){
  return m;
 }
 // cilj i stop za trenutak i
-const levels=(x,i)=>{const t=Math.max(CFG.minTarget,CFG.atrT*x.atr[i]/x.cl[i]);return {t,s:t/2}};
+const levels=(x,i,m)=>{const t=Math.max(CFG.minTarget,m*x.atr[i]/x.cl[i]);return {t,s:t/2}};
 const breakEven=(t,s)=>(s+CFG.cost)/(t+s);
 
 // ---------- model: logistička regresija (cilj prije stopa?) ----------
@@ -97,10 +97,10 @@ function fit(rows){
  return w;
 }
 let M=null,coins=[],prices={};
-function samples(c,btc){
+function samples(c,btc,m){
  const x=indicators(c),out=[];
  for(let i=200;i<c.length-CFG.horizon-1;i+=2){
-  const {t,s}=levels(x,i),p=x.cl[i];let y=0,res=null;
+  const {t,s}=levels(x,i,m),p=x.cl[i];let y=0,res=null;
   for(let j=i+1;j<=i+CFG.horizon;j++){
    if(c[j][3]<=p*(1-s)){res=-s;break}
    if(c[j][2]>=p*(1+t)){res=t;y=1;break}
@@ -112,21 +112,35 @@ function samples(c,btc){
 }
 async function train(){
  $('big').textContent='Učim model (1-2 min)...';
- const all=(await tickers()).filter(t=>!STABLE.includes(t.base)).sort((a,b)=>b.vol-a.vol);
- coins=all.slice(0,CFG.coins);
+ const all=(await tickers()).filter(t=>!STABLE.includes(t.base)).sort((a,b)=>b.vol-a.vol).slice(0,CFG.pool);
  const btcT=all.find(t=>t.base==='BTC'),btc=btcMap(await src.candles(btcT.s));
- let rows=[];
- for(const k of coins){try{const c=await src.candles(k.s);if(c.length>400)rows=rows.concat(samples(c,btc))}catch(e){log(k.s+' preskačem')}}
- if(rows.length<1500)throw new Error('premalo podataka');
- // učenje na starijem dijelu, provjera na novijem koji model nije vidio
- const times=rows.map(r=>r.time).sort((a,b)=>a-b),cut=times[Math.floor(times.length*0.7)];
- const tr=rows.filter(r=>r.time<cut-CFG.horizon*BAR),te=rows.filter(r=>r.time>=cut);
- const w=fit(tr),picked=te.filter(r=>prob(w,r.f)>=breakEven(r.t,r.s)+CFG.margin);
- const net=picked.reduce((q,r)=>q+r.res,0),win=picked.filter(r=>r.res>0).length;
- M={w,at:Date.now(),n:picked.length,win:picked.length?win/picked.length:0,avg:picked.length?net/picked.length:0};
- M.proven=M.n>=30&&M.avg>0;
- $('model').innerHTML=`<p><b>Provjera modela na podacima koje nije vidio:</b> ${M.n} signala, pogođeno ${(100*M.win).toFixed(0)}%, prosjek po trejdu <span class="${M.avg>0?'g':'r'}">${(100*M.avg).toFixed(2)}%</span>. ${M.proven?'<b class="g">Prošao provjeru.</b>':'<b class="r">Nije dokazan: ne vjeruj mu.</b>'}</p>`;
- log(`Model naučen na ${tr.length} primjera. Provjera: ${M.n} signala, ${(100*M.avg).toFixed(2)}% po trejdu`);
+ const data=[];
+ for(const k of all){try{const c=await src.candles(k.s);if(c.length<=400)continue;
+   // aktivnost zadnja 24h: mrtvi coinovi ispadaju, zamjenjuju ih življi
+   const last=c.slice(-96),move=last.reduce((q,r)=>q+(r[2]-r[3])/r[4],0)/last.length;
+   data.push({k,c,move})}catch(e){}}
+ const now=Date.now();
+ const active=data.filter(d=>d.k.base==='BTC'||!(S.bench[d.k.s]>now)).sort((a,b)=>b.move-a.move).slice(0,CFG.coins);
+ if(!active.some(d=>d.k.base==='BTC'))active.push(data.find(d=>d.k.base==='BTC'));
+ coins=active.map(d=>d.k);
+ let best=null;
+ for(const m of [2,3,4]){
+  let rows=[];for(const d of active)rows=rows.concat(samples(d.c,btc,m));
+  if(rows.length<1500)continue;
+  // uči na 60%, bira cilj na sljedećih 20%, provjerava na zadnjih 20%
+  const times=rows.map(r=>r.time).sort((a,b)=>a-b),c1=times[Math.floor(times.length*0.6)],c2=times[Math.floor(times.length*0.8)],gap=CFG.horizon*BAR;
+  const own=S.mem.filter(r=>r.m===m),tr=rows.filter(r=>r.time<c1-gap);
+  const w=fit(tr.concat(own,own,own));
+  const score=set=>{const p=set.filter(r=>prob(w,r.f)>=breakEven(r.t,r.s)+CFG.margin),net=p.reduce((q,r)=>q+r.res,0);
+    return {n:p.length,win:p.length?p.filter(r=>r.res>0).length/p.length:0,avg:p.length?net/p.length:0,net}};
+  const val=score(rows.filter(r=>r.time>=c1&&r.time<c2-gap)),test=score(rows.filter(r=>r.time>=c2));
+  if(!best||val.net>best.val.net)best={w,m,val,test};
+ }
+ if(!best)throw new Error('premalo podataka');
+ const t=best.test;
+ M={w:best.w,m:best.m,at:Date.now(),n:t.n,win:t.win,avg:t.avg,proven:t.n>=30&&t.avg>0&&best.val.avg>0};
+ $('model').innerHTML=`<p><b>Provjera na podacima koje model nije vidio:</b> ${M.n} signala, pogođeno ${(100*M.win).toFixed(0)}%, prosjek po trejdu <span class="${M.avg>0?'g':'r'}">${(100*M.avg).toFixed(2)}%</span>. ${M.proven?'<b class="g">Prošao provjeru.</b>':'<b class="r">Nije dokazan: ne vjeruj mu.</b>'}<br>Naučeno: cilj ${M.m}x volatilnost, ${S.mem.length} sopstvenih trejdova, prati ${coins.length} coinova.</p>`;
+ log(`Model naučen. Cilj ${M.m}x, provjera: ${M.n} signala, ${(100*M.avg).toFixed(2)}% po trejdu`);
 }
 
 // ---------- trgovanje ----------
@@ -134,6 +148,7 @@ const equity=()=>S.cash+Object.entries(S.pos).reduce((q,[s,p])=>q+p.size*(prices
 function close(s,px,why){
  const p=S.pos[s],res=p.size*(px/p.entry-1-CFG.cost);
  S.cash+=p.size+res;delete S.pos[s];
+ if(p.f){S.mem.push({f:p.f,y:res>0?1:0,m:p.m});S.mem=S.mem.slice(-400)}
  S.hist.unshift({s,res,why,at:Date.now(),prob:p.prob});S.hist=S.hist.slice(0,300);
  log(`ZATVORENO ${s} (${why}) ${res>=0?'+':''}${res.toFixed(2)} €`);
 }
@@ -151,6 +166,8 @@ async function manage(){
   if(px<=p.stop)close(s,px,'stop');
   else if(px>=p.target)close(s,p.target,'cilj');
   else if(Date.now()-p.at>CFG.horizon*BAR)close(s,px,'vrijeme');
+  else if(Date.now()-p.at>CFG.staleH*3600000&&Math.abs(px/p.entry-1)<CFG.staleMove){
+   close(s,px,'ne reaguje');S.bench[s]=Date.now()+6*3600000;coins=coins.filter(k=>k.s!==s||k.base==='BTC');lastBar=0}
  }
 }
 let lastBar=0;
@@ -160,21 +177,28 @@ async function predict(){
   try{
    const c=(await src.candles(k.s)).filter(r=>r[0]+BAR<=Date.now());
    const i=c.length-1;if(i<400||Date.now()-c[i][0]>3*BAR)continue;
-   const x=indicators(c),{t,s}=levels(x,i),p=prob(M.w,features(c,x,i,btc)),px=prices[k.s]||x.cl[i];
-   list.push({s:k.s,px,p,t,sl:s,need:breakEven(t,s)+CFG.margin,exp:px*(1+p*t-(1-p)*s)});
+   const x=indicators(c),{t,s}=levels(x,i,M.m),f=features(c,x,i,btc),p=prob(M.w,f),px=prices[k.s]||x.cl[i];
+   list.push({s:k.s,px,p,f,t,sl:s,need:breakEven(t,s)+CFG.margin,exp:px*(1+p*t-(1-p)*s)});
   }catch(e){}
  }
  list.sort((a,b)=>(b.p-b.need)-(a.p-a.need));
- const allow=M.proven||$('practice').checked,dd=1-equity()/S.peak;
- for(const q of list){
-  const ok=$('practice').checked?q.p>=0.3:q.p>=q.need;
-  if(!allow||!ok||dd>=CFG.maxDD||S.pos[q.s]||paused(q.s)||Object.keys(S.pos).length>=CFG.maxPos||S.cash<CFG.size)continue;
-  S.cash-=CFG.size;
-  S.pos[q.s]={entry:q.px,size:CFG.size,target:q.px*(1+q.t),stop:q.px*(1-q.sl),prob:q.p,at:Date.now(),seen:Date.now()};
-  log(`KUPLJENO ${q.s} po ${fmt(q.px)} | šansa za cilj ${(100*q.p).toFixed(0)}% | cilj ${fmt(q.px*(1+q.t))} | stop ${fmt(q.px*(1-q.sl))}`);
+ const practice=$('practice').checked,dd=1-equity()/S.peak;
+ const recent=S.hist.slice(0,10),bad=recent.length>=6&&recent.reduce((q,t)=>q+t.res,0)<0;
+ let bought=0,why='';
+ if(!practice&&!M.proven)why='model nije dokazan (uključi Vježbu da gledaš kako trguje)';
+ else if(!practice&&dd>=CFG.maxDD)why='pad od 15%';
+ else for(const q of list){
+  if(bad)q.need+=0.05;
+  if(Object.keys(S.pos).length>=CFG.maxPos||S.cash<CFG.size)break;
+  // vježba: uzima najbolje rangirane i kad je šansa mala
+  if((!practice&&q.p<q.need)||S.pos[q.s]||S.bench[q.s]>Date.now()||paused(q.s))continue;
+  S.cash-=CFG.size;bought++;
+  S.pos[q.s]={entry:q.px,size:CFG.size,target:q.px*(1+q.t),stop:q.px*(1-q.sl),prob:q.p,f:q.f,m:M.m,at:Date.now(),seen:Date.now()};
+  log(`KUPLJENO ${q.s} po ${fmt(q.px)} | šansa za cilj ${(100*q.p).toFixed(0)}%${practice?' (vježba)':''} | cilj ${fmt(q.px*(1+q.t))} | stop ${fmt(q.px*(1-q.sl))}`);
  }
+ if(!bought&&!Object.keys(S.pos).length)log('Nisam kupio: '+(why||(list.length?'nijedan coin nema dovoljnu šansu':'nema svježih podataka')));
  table('pred',['Coin','Cijena','Šansa za cilj','Potrebno','Očekivana cijena (8h)','Odluka'],
-  list.slice(0,15).map(q=>[q.s,fmt(q.px),(100*q.p).toFixed(0)+'%',(100*q.need).toFixed(0)+'%',fmt(q.exp),S.pos[q.s]?'DRŽI':q.p>=q.need&&allow?'KUPI':'ČEKAJ']));
+  list.slice(0,15).map(q=>[q.s,fmt(q.px),(100*q.p).toFixed(0)+'%',(100*q.need).toFixed(0)+'%',fmt(q.exp),S.pos[q.s]?'DRŽI':q.p>=q.need&&M.proven?'KUPI':'ČEKAJ']));
 }
 
 // ---------- prikaz ----------
@@ -203,6 +227,7 @@ async function tick(){
 $('start').onclick=()=>{on=true;awake();tick()};
 $('stop').onclick=()=>{on=false;$('big').textContent='Zaustavljen';try{lock&&lock.release()}catch(e){}};
 $('reset').onclick=()=>{if(confirm('Obrisati paper rezultate?')){S=fresh();save();render();$('log').textContent=''}};
+$('practice').onchange=()=>{lastBar=0;tick()};
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&on){awake();tick()}});
 setInterval(tick,30000);render();$('log').textContent=S.log.join('\n');
 </script></body></html>
