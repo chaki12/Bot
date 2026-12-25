@@ -21,10 +21,12 @@ canvas{width:100%;height:340px;display:block}
 .f i{display:block;height:8px;border-radius:4px}
 #log{font-size:12px;white-space:pre-wrap;color:#64748b;font-family:ui-monospace,monospace}
 </style></head><body>
-<h2>Neon bot v3 · paper</h2>
+<h2>Neon bot v6 · paper</h2>
 <button id="start">Pokreni</button><button id="stop" class="s">Stani</button><button id="reset" class="s">Resetuj</button>
 <p><label><input type="checkbox" id="practice"> Vježba: trguj i kad model nije dokazan (više trejdova)</label></p>
-<div id="big">Zaustavljen</div>
+<h3>Turbo (sitni brzi trejdovi, poseban paper račun)</h3>
+<div class="card"><button id="tstart">Turbo start</button><button id="tstop" class="s">Turbo stani</button><button id="treset" class="s">Turbo reset</button><p>Ulog po trejdu <input id="tsize" type="number" value="20" min="7" max="60" style="width:70px"> € · Cilj ČISTE zarade <input id="tgoal" type="number" value="0.5" min="0.1" max="5" step="0.1" style="width:70px"> €</p><div id="tstats"></div><div class="wrap"><table id="tpos"></table></div></div>
+<p><label><input type="checkbox" id="tvmode" checked> TradingView strategija (sweep, nivoi, povlačenje, engulfing, trendovi)</label></p><div id="tvtest" class="card"></div><div id="big">Zaustavljen</div>
 <div id="stats"></div>
 <div id="model"></div><div id="breadth"></div>
 <h3 id="ctitle">Chart</h3><div class="card"><canvas id="chart"></canvas></div>
@@ -34,7 +36,7 @@ canvas{width:100%;height:340px;display:block}
 <h3>Zatvoreni trejdovi</h3><div class="wrap"><table id="hist"></table></div>
 <h3>Dnevnik</h3><div id="log"></div>
 <script>
-const CFG={start:60,size:15,maxPos:4,coins:30,pool:60,staleH:2,staleMove:0.004,cost:0.007,minTarget:0.018,atrT:3,horizon:32,margin:0.03,maxDD:0.15,retrainH:2};
+const CFG={start:60,size:15,maxPos:4,need:5,coins:60,pool:90,staleH:2,staleMove:0.004,cost:0.007,minTarget:0.018,atrT:3,horizon:32,margin:0.03,maxDD:0.15,retrainH:2};
 const BAR=900000;
 const $=id=>document.getElementById(id);
 const fresh=()=>({cash:CFG.start,pos:{},hist:[],peak:CFG.start,log:[],mem:[],bench:{}});
@@ -153,9 +155,48 @@ async function train(){
   models[side]={w:best.w,m:best.m,n:t.n,win:t.win,avg:t.avg,proven:t.n>=30&&t.avg>0&&best.val.avg>0};
  }
  M={at:Date.now(),...models};
+ TV=tvBacktest(active,btc,3);
+ $('tvtest').innerHTML=`<b>TradingView pravila na zadnjih ~6 dana:</b> ${TV.n} trejdova, pogođeno ${(100*TV.win).toFixed(0)}%, po trejdu <span class="${TV.avg>0?'g':'r'}">${(100*TV.avg).toFixed(2)}%</span>, ukupno <span class="${TV.eur>0?'g':'r'}">${TV.eur.toFixed(2)} €</span> (ulog ${CFG.size} €, bez ograničenja broja pozicija)`;
  $('model').innerHTML='<b>Provjera na podacima koje model nije vidio</b>'+[1,-1].map(d=>{const m=M[d];return `<br>${d>0?'LONG':'SHORT'}: ${m.n} signala, pogođeno ${(100*m.win).toFixed(0)}%, po trejdu <span class="${m.avg>0?'g':'r'}">${(100*m.avg).toFixed(2)}%</span> ${m.proven?'<b class="g">dokazan</b>':'<b class="r">nije dokazan</b>'}`}).join('');
  log(`Model naučen. Long ${M[1].n} signala, short ${M[-1].n} signala u provjeri`);
 }
+
+// ---------- TradingView logika ----------
+function tvPrep(c,x){return {e9:ema(x.cl,9),e21:ema(x.cl,21),e800:ema(x.cl,800)}}
+function tvSignal(c,x,q,i,side,btc){
+ const L=side>0,r=c[i],o=r[1],cl=r[4],green=side*(cl-o)>0,pr=c[i-1];
+ const ext=(a,b)=>{let v=L?1e18:-1e18;for(let j=a;j<b;j++)v=L?Math.min(v,c[j][3]):Math.max(v,c[j][2]);return v};
+ const wick=L?r[3]:r[2],lvl20=ext(i-20,i),day=ext(i-192,i-96);
+ const sweep=green&&side*(wick-lvl20)<0&&side*(cl-lvl20)>0;
+ const reject=green&&side*(wick-day*(1+side*0.002))<=0&&side*(cl-day)>0;
+ const pull=green&&side*(q.e9[i]-q.e21[i])>0&&side*(wick-q.e21[i])<=0&&side*(cl-q.e9[i])>0;
+ const engulf=green&&side*(pr[4]-pr[1])<0&&side*(cl-pr[1])>=0&&side*(pr[4]-o)>=0;
+ const setup=sweep?'sweep':reject?'odbijanje od nivoa':pull?'povlačenje':engulf?'engulfing':'';
+ let vol=0,pv=0,v=0;for(let j=i-19;j<=i;j++)vol+=c[j][5];
+ for(let j=i-95;j<=i;j++){pv+=(c[j][2]+c[j][3]+c[j][4])/3*c[j][5];v+=c[j][5]}
+ const rsi=100*x.gain[i]/((x.gain[i]+x.loss[i])||1),b=btc.get(r[0]);
+ const checks=[side*(cl-x.e200[i])>0,side*(cl-q.e800[i])>0,side*(x.macd[i]-x.sig[i])>0,L?rsi>45&&rsi<70:rsi<55&&rsi>30,r[5]>vol/20,side*(cl-pv/(v||1))>0,!!b&&side*b[2]>0];
+ return {setup,score:checks.filter(Boolean).length};
+}
+// ista pravila na zadnjih ~6 dana, sa provizijom
+function tvBacktest(data,btc,m){
+ let n=0,w=0,sum=0;
+ for(const d of data){
+  const c=d.c,x=indicators(c),q=tvPrep(c,x);
+  for(let i=400;i<c.length-CFG.horizon-1;i++)for(const side of [1,-1]){
+   const z=tvSignal(c,x,q,i,side,btc);if(!z.setup||z.score<CFG.need)continue;
+   const {t,s}=levels(x,i,m),p=x.cl[i];let res=null,j=i+1;
+   for(;j<=i+CFG.horizon;j++){
+    if(side>0?c[j][3]<=p*(1-s):c[j][2]>=p*(1+s)){res=-s;break}
+    if(side>0?c[j][2]>=p*(1+t):c[j][3]<=p*(1-t)){res=t;break}
+   }
+   if(res===null){j=i+CFG.horizon;res=side*(c[j][4]/p-1)}
+   res-=CFG.cost;n++;sum+=res;if(res>0)w++;i=j;break;
+  }
+ }
+ return {n,win:n?w/n:0,avg:n?sum/n:0,eur:sum*CFG.size};
+}
+let TV=null;
 
 // ---------- trgovanje ----------
 const equity=()=>S.cash+Object.entries(S.pos).reduce((q,[s,p])=>q+p.size*(1+p.side*((prices[s]||p.entry)/p.entry-1)),0);
@@ -192,40 +233,99 @@ async function predict(){
   try{
    const c=(await src.candles(k.s)).filter(r=>r[0]+BAR<=Date.now());
    const i=c.length-1;if(i<400||Date.now()-c[i][0]>3*BAR)continue;
-   const x=indicators(c),px=prices[k.s]||x.cl[i];
+   const x=indicators(c),px=prices[k.s]||x.cl[i],tq=tvPrep(c,x);
    for(const side of [1,-1]){
     const m=M[side],{t,s}=levels(x,i,m.m),f=features(c,x,i,btc),p=prob(m.w,f);
-    list.push({s:k.s,side,px,p,f,t,sl:s,c,need:breakEven(t,s)+CFG.margin,exp:px*(1+side*(p*t-(1-p)*s))});
+    const z=tvSignal(c,x,tq,i,side,btc);
+    list.push({s:k.s,side,px,p,f,t,sl:s,c,tv:z,ok:!!z.setup&&z.score>=CFG.need,need:breakEven(t,s)+CFG.margin,exp:px*(1+side*(p*t-(1-p)*s))});
    }
   }catch(e){}
  }
  list.sort((a,b)=>(b.p-b.need)-(a.p-a.need));
  const up=list.filter(q=>q.side>0),breadth=up.filter(q=>q.c.at(-1)[4]>ema(q.c.map(r=>r[4]),200).at(-1)).length/(up.length||1);
  $('breadth').textContent=`Širina tržišta: ${(100*breadth).toFixed(0)}% coinova iznad EMA 200`;
+ if($('tvmode').checked)list.sort((a,b)=>(b.ok-a.ok)||(b.tv.score-a.tv.score)||(b.p-a.p));
  last=list;
  const practice=$('practice').checked,dd=1-equity()/S.peak;
  const recent=S.hist.slice(0,10),bad=recent.length>=6&&recent.reduce((q,t)=>q+t.res,0)<0;
  let bought=0,why='';
- if(!practice&&!M[1].proven&&!M[-1].proven)why='model nije dokazan (uključi Vježbu da gledaš kako trguje)';
- else if(!practice&&dd>=CFG.maxDD)why='pad od 15%';
+ const tv=$('tvmode').checked,proven=q=>tv?TV.avg>0&&TV.n>=30:M[q.side].proven;
+ if(dd>=CFG.maxDD&&!practice)why='pad od 15%';
  else for(const q of list){
-  if(bad)q.need+=0.05;
   if(Object.keys(S.pos).length>=CFG.maxPos||S.cash<CFG.size)break;
-  // vježba: uzima najbolje rangirane i kad je šansa mala
-  if((!practice&&(q.p<q.need||!M[q.side].proven))||S.pos[q.s]||S.bench[q.s]>Date.now()||paused(q.s))continue;
+  if(S.pos[q.s]||S.bench[q.s]>Date.now()||paused(q.s))continue;
+  // TradingView: treba setup i dovoljno provjera; model: treba dovoljna šansa
+  if(tv&&!q.ok)continue;
+  if(!practice&&(!proven(q)||(!tv&&q.p<q.need+(bad?0.05:0))))continue;
   // knjiga naloga: ne ulazi protiv jakog pritiska
   const ob=await imbalance(q.s);if(q.side*ob<-0.3)continue;
   S.cash-=CFG.size;bought++;
   S.pos[q.s]={entry:q.px,size:CFG.size,side:q.side,target:q.px*(1+q.side*q.t),stop:q.px*(1-q.side*q.sl),prob:q.p,f:q.f,m:M.m,at:Date.now(),seen:Date.now()};
-  log(`${q.side>0?'LONG':'SHORT'} ${q.s} po ${fmt(q.px)} | šansa za cilj ${(100*q.p).toFixed(0)}%${practice?' (vježba)':''} | cilj ${fmt(q.px*(1+q.side*q.t))} | stop ${fmt(q.px*(1-q.side*q.sl))}`);
+  log(`${q.side>0?'LONG':'SHORT'} ${q.s} po ${fmt(q.px)} |${tv?' '+q.tv.setup+' '+q.tv.score+'/7 |':''} šansa za cilj ${(100*q.p).toFixed(0)}%${practice?' (vježba)':''} | cilj ${fmt(q.px*(1+q.side*q.t))} | stop ${fmt(q.px*(1-q.side*q.sl))}`);
  }
- if(!bought&&!Object.keys(S.pos).length)log('Nisam kupio: '+(why||(list.length?'nijedan coin nema dovoljnu šansu':'nema svježih podataka')));
- table('pred',['Coin','Smjer','Cijena','Šansa','Potrebno','Očekivano','Odluka'],
-  list.slice(0,16).map(q=>[q.s,q.side>0?'<span class="g">▲ long</span>':'<span class="r">▼ short</span>',fmt(q.px),(100*q.p).toFixed(0)+'%',(100*q.need).toFixed(0)+'%',fmt(q.exp),S.pos[q.s]?'DRŽI':q.p>=q.need&&M[q.side].proven?(q.side>0?'KUPI':'PRODAJ'):'ČEKAJ']));
+ if(!bought&&!Object.keys(S.pos).length)log('Nisam kupio: '+(why||(tv?(TV.avg>0||practice?'nema coina sa setupom':'pravila su u minusu na istoriji (Vježba ih ipak pokreće)'):'nijedan coin nema dovoljnu šansu')));
+ table('pred',['Coin','Smjer','Setup','Cijena','Šansa','Potrebno','Očekivano','Odluka'],
+  list.slice(0,16).map(q=>[q.s,q.side>0?'<span class="g">▲ long</span>':'<span class="r">▼ short</span>',q.tv.setup?q.tv.setup+' '+q.tv.score+'/7':q.tv.score+'/7',fmt(q.px),(100*q.p).toFixed(0)+'%',(100*q.need).toFixed(0)+'%',fmt(q.exp),S.pos[q.s]?'DRŽI':($('tvmode').checked?q.ok&&TV.avg>0:q.p>=q.need&&M[q.side].proven)?(q.side>0?'KUPI':'PRODAJ'):'ČEKAJ']));
  [...$('pred').querySelectorAll?.('tr')||[]].slice(1).forEach((tr,i)=>tr.onclick=()=>show(list[i].s,list[i].side));
  const open=Object.entries(S.pos)[0],want=sel||(open?{s:open[0],side:open[1].side}:list[0]);
  if(want)await show(want.s,want.side,false);
 }
+
+// ---------- turbo: sitni trejdovi svakih par sekundi ----------
+const TB={start:60,maxMs:4*3600000,look:30000,minMove:0.0008};
+const tfresh=()=>({net:0,fees:0,n:0,wins:0,pos:{},learn:{prati:[],kontra:[]}});
+let T=tfresh();try{T=Object.assign(T,JSON.parse(localStorage.getItem('turbo5')||'{}'))}catch(e){}
+const tsave=()=>{try{localStorage.setItem('turbo5',JSON.stringify(T))}catch(e){}};
+let ton=false,tbusy=false,tape={};
+const avg=a=>a.length?a.reduce((q,v)=>q+v,0)/a.length:0;
+// uči: koja taktika zadnje vrijeme manje gubi (20% vremena proba drugu)
+function tactic(){const b=avg(T.learn.prati)>=avg(T.learn.kontra)?'prati':'kontra';return Math.random()<0.2?(b==='prati'?'kontra':'prati'):b}
+// cilj = tražena čista zarada + provizija
+function plan2(){
+ const size=Math.max(7,Math.min(TB.start,+$('tsize').value||20)),goal=Math.max(0.1,+$('tgoal').value||0.5);
+ const tp=goal/size+CFG.cost,sl=Math.max(0.01,tp/2);
+ return {size,goal,tp,sl,max:Math.max(1,Math.floor(TB.start/size)),need:(sl+CFG.cost)/(tp+sl),loss:size*(sl+CFG.cost)};
+}
+function turboStep(list,now){
+ const P=plan2();
+ for(const k of list){const a=tape[k.s]||(tape[k.s]=[]);a.push([now,k.price]);while(a.length&&now-a[0][0]>TB.look*2)a.shift()}
+ const px=Object.fromEntries(list.map(k=>[k.s,k.price]));
+ for(const [sym,p] of Object.entries(T.pos)){
+  const move=p.side*((px[sym]||p.entry)/p.entry-1);
+  if(move<p.tp&&move>-p.sl&&now-p.at<TB.maxMs)continue;
+  const fee=p.size*CFG.cost,res=p.size*move-fee;
+  T.net+=res;T.fees+=fee;T.n++;if(res>0)T.wins++;
+  T.learn[p.tac]=T.learn[p.tac].concat(res).slice(-30);delete T.pos[sym];
+ }
+ if(TB.start+T.net<=TB.start*(1-CFG.maxDD))return false;
+ const moves=list.map(k=>{const a=tape[k.s],old=a.find(r=>now-r[0]<=TB.look);return {s:k.s,price:k.price,m:old&&now-old[0]>=10000?k.price/old[1]-1:0}})
+  .filter(q=>Math.abs(q.m)>=TB.minMove&&!T.pos[q.s]).sort((a,b)=>Math.abs(b.m)-Math.abs(a.m));
+ for(const q of moves){
+  if(Object.keys(T.pos).length>=P.max||Object.values(T.pos).reduce((a,p)=>a+p.size,0)+P.size>TB.start+T.net)break;
+  const tac=tactic(),side=Math.sign(q.m)*(tac==='prati'?1:-1);
+  T.pos[q.s]={entry:q.price,side,tac,at:now,size:P.size,tp:P.tp,sl:P.sl};
+ }
+ return true;
+}
+function trender(){
+ const c=v=>v>=0?'g':'r';
+ const P=plan2();
+ $('tstats').innerHTML=`<p>Za +${P.goal.toFixed(2)} € čisto cijena mora <b>${(100*P.tp).toFixed(1)}%</b> u tvom smjeru · stop gubi <b class="r">${P.loss.toFixed(2)} €</b> · za nulu treba pogoditi <b>${(100*P.need).toFixed(0)}%</b></p><p>Trejdova: <b>${T.n}</b> · pogođeno ${T.n?(100*T.wins/T.n).toFixed(0):'-'}%<br>Od kretanja cijene: <b class="${c(T.net+T.fees)}">${(T.net+T.fees).toFixed(2)} €</b><br>Provizije i proklizavanje: <b class="r">-${T.fees.toFixed(2)} €</b><br>Stvarni rezultat: <b class="${c(T.net)}">${T.net.toFixed(2)} €</b> · kapital ${(TB.start+T.net).toFixed(2)} €<br>Naučeno po trejdu: prati ${avg(T.learn.prati).toFixed(3)} €, kontra ${avg(T.learn.kontra).toFixed(3)} €</p>`;
+ table('tpos',['Coin','Smjer','Ulaz','Cilj','Stop','Taktika'],Object.entries(T.pos).map(([k,p])=>[k,p.side>0?'long':'short',fmt(p.entry),fmt(p.entry*(1+p.side*p.tp)),fmt(p.entry*(1-p.side*p.sl)),p.tac]));
+}
+async function ttick(){
+ if(!ton||tbusy)return;tbusy=true;
+ try{
+  const list=(await tickers()).filter(t=>!STABLE.includes(t.base)).sort((a,b)=>b.vol-a.vol).slice(0,40);
+  if(!turboStep(list,Date.now())){ton=false;log('Turbo stao: izgubljeno 15% paper kapitala')}
+  trender();tsave();
+ }catch(e){log('Turbo greška: '+e.message)}
+ tbusy=false;
+}
+$('tsize').oninput=$('tgoal').oninput=()=>trender();
+$('tstart').onclick=()=>{ton=true;tape={};awake();ttick()};
+$('tstop').onclick=()=>{ton=false};
+$('treset').onclick=()=>{T=tfresh();tape={};tsave();trender()};
 
 // ---------- prikaz ----------
 let last=[],sel=null;
@@ -285,7 +385,7 @@ async function tick(){
 $('start').onclick=()=>{on=true;awake();tick()};
 $('stop').onclick=()=>{on=false;$('big').textContent='Zaustavljen';try{lock&&lock.release()}catch(e){}};
 $('reset').onclick=()=>{if(confirm('Obrisati paper rezultate?')){S=fresh();save();render();$('log').textContent=''}};
-$('practice').onchange=()=>{lastBar=0;tick()};
+$('practice').onchange=$('tvmode').onchange=()=>{lastBar=0;tick()};
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&on){awake();tick()}});
-setInterval(tick,30000);render();$('log').textContent=S.log.join('\n');
+setInterval(tick,30000);setInterval(ttick,5000);trender();render();$('log').textContent=S.log.join('\n');
 </script></body></html>
